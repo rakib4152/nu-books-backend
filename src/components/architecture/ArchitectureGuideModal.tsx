@@ -40,7 +40,7 @@ export const ArchitectureGuideModal: React.FC = () => {
             <ul className="list-disc pl-4 space-y-1 text-[11px] text-neutral-600 dark:text-neutral-300">
               <li>Low-latency TLS edge termination</li>
               <li>Zod request input validation</li>
-              <li>JWT / Session token authentication</li>
+              <li>Better Auth session &amp; RBAC verification</li>
               <li>Presigned R2/S3 upload URLs</li>
             </ul>
           </div>
@@ -165,11 +165,10 @@ pm2 save`}
 {`cd apps/api
 wrangler secret put DB_SERVICE_URL
 wrangler secret put DB_SERVICE_SECRET
-wrangler secret put SESSION_SECRET
 wrangler deploy`}
               </pre>
               <button
-                onClick={() => copyToClipboard(`cd apps/api\nwrangler secret put DB_SERVICE_URL\nwrangler secret put DB_SERVICE_SECRET\nwrangler secret put SESSION_SECRET\nwrangler deploy`, 3)}
+                onClick={() => copyToClipboard(`cd apps/api\nwrangler secret put DB_SERVICE_URL\nwrangler secret put DB_SERVICE_SECRET\nwrangler deploy`, 3)}
                 className="absolute top-2 right-2 p-1.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300"
               >
                 {copiedIndex === 3 ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}

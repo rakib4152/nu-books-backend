@@ -11,29 +11,49 @@
  * upstream requests forwarded from the Cloudflare Worker API Gateway.
  */
 
+import crypto from 'node:crypto';
 import express, { Request, Response, NextFunction } from 'express';
+import { toNodeHandler } from 'better-auth/node';
+import { auth } from './auth';
 import { db } from '../../../src/lib/database';
 
 const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 4000;
-const DB_SERVICE_SECRET = process.env.DB_SERVICE_SECRET || 'dev_secret_key_change_in_production';
+const EPHEMERAL_DEV_DAEMON_SECRET = crypto.randomBytes(32).toString('hex');
 
-// Standard Middlewares
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+function getDaemonSecret(): string | null {
+  const configured = process.env.DB_SERVICE_SECRET?.trim();
+  if (configured) return configured;
+  if (process.env.NODE_ENV === 'production') {
+    return null;
+  }
+  return EPHEMERAL_DEV_DAEMON_SECRET;
+}
+
+function isValidWorkerAuthorization(headerValue: string | string[] | undefined): boolean {
+  const expectedSecret = getDaemonSecret();
+  if (!expectedSecret || typeof headerValue !== 'string') return false;
+  const expectedHeader = `Bearer ${expectedSecret}`;
+  const providedBuf = Buffer.from(headerValue);
+  const expectedBuf = Buffer.from(expectedHeader);
+  if (providedBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
 
 // Health Check (Open to load balancer / monitor)
-app.get(['/health', '/api/v1/health'], (req: Request, res: Response) => {
+app.get(['/health', '/api/v1/health'], (_req: Request, res: Response) => {
   res.status(200).json({
     status: 'healthy',
     service: 'foliopress-hostinger-node-daemon',
     runtime: 'nodejs-prisma-mysql',
+    authProvider: 'better-auth',
     database: {
       type: 'MySQL (Hostinger Business Shared Hosting)',
       connected: true,
       poolSize: 10,
     },
     microservices: {
+      authService: 'BETTER_AUTH_ONLINE',
       subjectService: 'ONLINE',
       bookService: 'ONLINE',
       chapterService: 'ONLINE',
@@ -45,10 +65,9 @@ app.get(['/health', '/api/v1/health'], (req: Request, res: Response) => {
   });
 });
 
-// Mutual Secret Authentication Middleware
+// Mutual Secret Authentication Middleware (applies to Better Auth & all downstream microservices)
 app.use((req: Request, res: Response, next: NextFunction): void => {
-  const authHeader = req.headers['x-worker-authorization'];
-  if (authHeader !== `Bearer ${DB_SERVICE_SECRET}`) {
+  if (!isValidWorkerAuthorization(req.headers['x-worker-authorization'])) {
     res.status(401).json({
       success: false,
       error: {
@@ -60,6 +79,19 @@ app.use((req: Request, res: Response, next: NextFunction): void => {
   }
   next();
 });
+
+// -------------------------------------------------------------
+// 0. BETTER AUTH SERVICE (/api/v1/auth/*)
+// Mounted BEFORE express.json() as required by Better Auth's Node handler.
+// -------------------------------------------------------------
+const betterAuthHandler = toNodeHandler(auth);
+app.all(/^\/api\/v1\/auth(\/.*)?$/, (req: Request, res: Response) => {
+  void betterAuthHandler(req, res);
+});
+
+// Standard Middlewares for all non-auth microservices
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
 // -------------------------------------------------------------
 // 1. SUBJECT SERVICE (/api/v1/admin/subjects)

@@ -53,7 +53,7 @@ The system is decomposed into a lightweight Edge API Gateway and an upstream Nod
 │           CLOUDFLARE WORKERS API GATEWAY (apps/api)                    │
 │   • Edge Routing (/api/v1/*)          • Sliding-Window Rate Limiting   │
 │   • CORS Allowlist Enforcement        • Distributed Tracing (Req-ID)  │
-│   • JWT / Session Auth Verification   • Role-Based Access (RBAC)       │
+│   • Better Auth Session Verification  • Role-Based Access (RBAC)       │
 └───────────────────────────────────┬────────────────────────────────────┘
                                     │ Authenticated HTTPS
                                     │ Header: X-Worker-Authorization: Bearer <SECRET>
@@ -63,13 +63,13 @@ The system is decomposed into a lightweight Edge API Gateway and an upstream Nod
 │   Port 4000 / Passenger / PM2 on Hostinger Business Hosting            │
 │                                                                        │
 │   ┌───────────────────────┐              ┌──────────────────────────┐  │
-│   │ 1. Subject Service    │              │ 2. SubjectYear Service   │  │
+│   │ 0. Better Auth Service│              │ 1. Subject Service       │  │
 │   ├───────────────────────┤              ├──────────────────────────┤  │
-│   │ 3. Book Service       │              │ 4. Chapter Tree Service  │  │
+│   │ 2. SubjectYear Service│              │ 3. Book Service          │  │
 │   ├───────────────────────┤              ├──────────────────────────┤  │
-│   │ 5. PDF Engine Service │              │ 6. Access & Entitlement  │  │
+│   │ 4. Chapter Tree Svc   │              │ 5. PDF Engine Service    │  │
 │   ├───────────────────────┤              ├──────────────────────────┤  │
-│   │ 7. Reader Sync Service│              │ 8. Audit & Health Engine │  │
+│   │ 6. Access & Entitlement│             │ 7. Reader Sync & Audit   │  │
 │   └───────────────────────┘              └──────────────────────────┘  │
 │                                   │                                    │
 │                 Prisma ORM (Local TCP 127.0.0.1:3306)                  │
@@ -85,8 +85,8 @@ The system is decomposed into a lightweight Edge API Gateway and an upstream Nod
 
 | Microservice | Route Prefix | Responsibility |
 | :--- | :--- | :--- |
-| **Edge API Gateway** | `/api/v1/*` | Rate limiting, CORS, tracing, auth token decoding, upstream routing. |
-| **Auth Service** | `/api/v1/auth/*` | Admin/Reader authentication, session token issuance, password verification. |
+| **Edge API Gateway** | `/api/v1/*` | Rate limiting, CORS, tracing, Better Auth session check, upstream routing. |
+| **Better Auth Service** | `/api/v1/auth/*` | Sole authentication service (email/password, HttpOnly cookies, Bearer tokens for Expo RN, RBAC roles via Prisma MySQL). |
 | **Subject Service** | `/api/v1/admin/subjects` | CRUD operations for subjects, ordering, active status toggles. |
 | **SubjectYear Service** | `/api/v1/admin/subject-years` | Manages year associations per subject with composite uniqueness. |
 | **Book Service** | `/api/v1/admin/books` | Book lifecycle, pricing, draft/published status transitions, cascading deletions. |
@@ -167,20 +167,71 @@ enum EntitlementStatus {
 }
 
 model User {
-  id            String             @id @default(cuid())
-  email         String             @unique
-  passwordHash  String
-  name          String
-  role          Role               @default(USER)
-  createdAt     DateTime           @default(now())
-  updatedAt     DateTime           @updatedAt
-  entitlements  Entitlement[]
-  progress      ReadingProgress[]
-  bookmarks     Bookmark[]
-  highlights    Highlight[]
-  auditLogs     AuditLog[]
+  id              String            @id @default(uuid()) @db.VarChar(36)
+  name            String            @db.VarChar(128)
+  email           String            @unique @db.VarChar(191)
+  emailVerified   Boolean           @default(false)
+  image           String?           @db.VarChar(512)
+  role            Role              @default(USER)
+  sessions        Session[]
+  accounts        Account[]
+  entitlements    Entitlement[]
+  readingProgress ReadingProgress[]
+  bookmarks       Bookmark[]
+  highlights      Highlight[]
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
 
   @@map("users")
+}
+
+model Session {
+  id        String   @id @default(uuid()) @db.VarChar(36)
+  expiresAt DateTime
+  token     String   @unique @db.VarChar(255)
+  ipAddress String?  @db.VarChar(64)
+  userAgent String?  @db.Text
+  userId    String   @db.VarChar(36)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model Account {
+  id                    String    @id @default(uuid()) @db.VarChar(36)
+  accountId             String    @db.VarChar(191)
+  providerId            String    @db.VarChar(64)
+  userId                String    @db.VarChar(36)
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?   @db.Text
+  refreshToken          String?   @db.Text
+  idToken               String?   @db.Text
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?   @db.Text
+  password              String?   @db.VarChar(255)
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([userId])
+  @@unique([providerId, accountId])
+  @@map("accounts")
+}
+
+model Verification {
+  id         String   @id @default(uuid()) @db.VarChar(36)
+  identifier String   @db.VarChar(191)
+  value      String   @db.Text
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+  @@map("verifications")
 }
 
 model Subject {
@@ -485,12 +536,14 @@ All endpoints are exposed under `/api/v1` through the Cloudflare Worker API Gate
 | `GET` | `/api/v1/health` | None | Edge and microservice health check. |
 | `GET` | `/api/v1/gateway/services` | None | Dynamic service catalog and hierarchy metadata. |
 
-#### Authentication
+#### Authentication (Better Auth — Sole Auth Service)
 | Method | Endpoint | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/v1/auth/login` | None | Authenticate admin or user; returns JWT session token. |
-| `GET` | `/api/v1/auth/me` | Bearer | Returns the authenticated session user profile. |
-| `POST` | `/api/v1/auth/logout` | Bearer | Invalidates current session. |
+| `POST` | `/api/v1/auth/sign-up/email` | None | Register a new reader account (`role` locked to `USER` via `input: false`). |
+| `POST` | `/api/v1/auth/sign-in/email` | None | Authenticate with email/password; sets HttpOnly cookie and returns `set-auth-token` Bearer header. |
+| `GET` | `/api/v1/auth/get-session` | Cookie / Bearer | Returns the active Better Auth session and user profile (also used by API Gateway). |
+| `POST` | `/api/v1/auth/sign-out` | Cookie / Bearer | Revokes the active Better Auth session in MySQL. |
+| `GET` | `/api/v1/auth/list-sessions` | Cookie / Bearer | Lists all active sessions for the current user. |
 
 #### Subject Service (Admin)
 | Method | Endpoint | Auth | Description |
@@ -582,7 +635,7 @@ export async function fetchBookChapterTree(bookId: string, userToken?: string) {
 ### Entitlement Verification Flow
 1. When a reader opens a book, the mobile app calls `GET /api/v1/books/:id`.
 2. If `isPaid === false`, reading proceeds immediately.
-3. If `isPaid === true`, the reader app verifies access by passing the reader's JWT token. The gateway confirms an `ACTIVE` record in `entitlements`.
+3. If `isPaid === true`, the reader app verifies access by passing the Better Auth Bearer token (`Authorization: Bearer <token>`). The gateway validates the session via Better Auth and confirms an `ACTIVE` record in `entitlements`.
 4. If entitled, a signed, short-lived PDF stream URL or chapter page tokens are delivered.
 
 ---
@@ -614,7 +667,10 @@ Follow these exact steps to deploy the Node.js daemon and MySQL database on Host
    NODE_ENV=production
    PORT=4000
    DATABASE_URL="mysql://u123456789_folioadmin:YourStrongPassword@127.0.0.1:3306/u123456789_foliopress"
-   DB_SERVICE_SECRET="c4a7e93f21b8a45e9987f61d2a3c5e7b"
+   DB_SERVICE_SECRET="<generate-32-byte-hex-secret>"
+   BETTER_AUTH_SECRET="<generate-32-byte-hex-secret>"
+   BETTER_AUTH_URL="https://api.foliopress.io"
+   BETTER_AUTH_TRUSTED_ORIGINS="https://admin.foliopress.io,https://reader.foliopress.io"
    ```
 
 ### 8.3 Prisma Migration Execution
@@ -660,11 +716,6 @@ Execute via Wrangler CLI:
 ```bash
 # Set mutual pre-shared secret (must match Hostinger DB_SERVICE_SECRET)
 npx wrangler secret put DB_SERVICE_SECRET
-# Enter: c4a7e93f21b8a45e9987f61d2a3c5e7b
-
-# Set JWT session secret
-npx wrangler secret put SESSION_SECRET
-# Enter: a89b7e4f123d567c890123456789abcdef
 ```
 
 ### 9.3 Deploy
@@ -681,5 +732,6 @@ npx wrangler deploy
 2. **Composite Uniqueness:** Always preserve `@@unique([subjectId, year])` on `SubjectYear`.
 3. **Cascade Integrity:** Deleting a `Book` must cascade-delete all its `Chapter`, `PdfFile`, `PdfProcessingJob`, and `Entitlement` records.
 4. **Daemon Authentication:** Never bypass `X-Worker-Authorization: Bearer <SECRET>` when calling upstream Hostinger endpoints.
-5. **Standardized Responses:** Every API response must strictly match the `{ success: true, data, meta }` or `{ success: false, error: { code, message } }` format.
-6. **No Direct MySQL from Workers:** Never attempt to connect directly to MySQL from Cloudflare Workers without using the Hostinger Node.js daemon bridge.
+5. **Sole Auth Service:** Better Auth (`apps/database-service/src/auth.ts`) is the exclusive authentication service. Do NOT add parallel custom JWT/login handlers or hardcode demo tokens.
+6. **Standardized Responses:** Every non-Better-Auth API response must strictly match the `{ success: true, data, meta }` or `{ success: false, error: { code, message } }` format.
+7. **No Direct MySQL from Workers:** Never attempt to connect directly to MySQL from Cloudflare Workers without using the Hostinger Node.js daemon bridge.

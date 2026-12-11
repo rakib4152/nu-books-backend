@@ -1,16 +1,20 @@
 /**
  * FolioPress API Gateway
- * Cloudflare Worker + Hono Router
+ * Cloudflare Worker Router
  *
  * Exposes unified /api/v1 REST endpoints, applies rate limiting, request tracing,
- * JWT session authentication, RBAC, and routes requests to the appropriate
+ * Better Auth session verification, RBAC, and routes requests to the appropriate
  * backend microservice running on the Hostinger Node.js daemon.
  */
 
-import { generateRequestId, requestIdMiddleware } from './middleware/request-id';
+import { requestIdMiddleware } from './middleware/request-id';
 import { handleCorsPreflight, applyCorsHeaders } from './middleware/cors';
 import { checkRateLimit } from './middleware/rate-limiter';
-import { extractAuthToken, verifySessionToken, requireRole, AuthUser } from './middleware/auth';
+import {
+  getBetterAuthSession,
+  requireRole,
+  BetterAuthSessionContext,
+} from './middleware/better-auth';
 import { createSuccessResponse, createErrorResponse } from './middleware/error-handler';
 
 export interface Env {
@@ -18,10 +22,18 @@ export interface Env {
   API_VERSION?: string;
   DB_SERVICE_URL: string;
   DB_SERVICE_SECRET: string;
-  SESSION_SECRET: string;
+  BETTER_AUTH_URL?: string;
   AUTH_ALLOWED_ORIGINS?: string;
-  R2_PDF_BUCKET?: any;
+  R2_PDF_BUCKET?: unknown;
 }
+
+const INTERNAL_IDENTITY_HEADERS = [
+  'x-worker-authorization',
+  'x-auth-user-id',
+  'x-auth-user-role',
+  'x-auth-user-email',
+  'x-auth-session-id',
+];
 
 export class ApiGateway {
   private env: Env;
@@ -29,10 +41,10 @@ export class ApiGateway {
 
   constructor(env: Env) {
     this.env = env;
-    this.allowedOrigins = (env.AUTH_ALLOWED_ORIGINS || '*')
+    this.allowedOrigins = (env.AUTH_ALLOWED_ORIGINS || 'http://localhost:3000')
       .split(',')
-      .map(s => s.trim())
-      .filter(Boolean);
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s !== '*');
   }
 
   public async dispatch(request: Request): Promise<Response> {
@@ -45,7 +57,10 @@ export class ApiGateway {
     // 2. Request Tracing
     return requestIdMiddleware(request, async (req, requestId) => {
       // 3. Rate Limiting
-      const clientIp = req.headers.get('cf-connecting-ip') || req.headers.get('x-forwarded-for') || '127.0.0.1';
+      const clientIp =
+        req.headers.get('cf-connecting-ip') ||
+        req.headers.get('x-forwarded-for') ||
+        '127.0.0.1';
       const rateCheck = checkRateLimit(clientIp, { windowMs: 60_000, maxRequests: 180 });
 
       if (!rateCheck.allowed) {
@@ -81,9 +96,11 @@ export class ApiGateway {
         {
           status: 'healthy',
           gateway: 'foliopress-edge-worker',
+          authProvider: 'better-auth',
           environment: this.env.ENVIRONMENT || 'production',
           timestamp: new Date().toISOString(),
           microservices: {
+            authService: 'BETTER_AUTH_ONLINE',
             subjectService: 'ONLINE',
             bookService: 'ONLINE',
             chapterService: 'ONLINE',
@@ -101,53 +118,82 @@ export class ApiGateway {
       return createSuccessResponse(
         {
           gatewayVersion: 'v1.0.0',
+          authProvider: 'better-auth',
           hierarchy: 'Subject -> Year -> Book -> PDF File -> Chapter -> Subchapter',
           services: [
-            { name: 'Auth Service', prefix: '/api/v1/auth' },
+            { name: 'Better Auth Service', prefix: '/api/v1/auth' },
             { name: 'Subject Service', prefix: '/api/v1/admin/subjects' },
             { name: 'Subject Year Service', prefix: '/api/v1/admin/subject-years' },
             { name: 'Book Service', prefix: '/api/v1/admin/books' },
             { name: 'PDF Processing Service', prefix: '/api/v1/admin/processing-jobs' },
             { name: 'Chapter Service', prefix: '/api/v1/admin/chapters' },
             { name: 'Access & Entitlements Service', prefix: '/api/v1/admin/access' },
-            { name: 'Public Reader Service (Expo RN)', prefix: '/api/v1/books' },
+            { name: 'Reader Data Service (Expo RN)', prefix: '/api/v1/reader' },
+            { name: 'Public Reader Catalog (Expo RN)', prefix: '/api/v1/books' },
           ],
         },
         { requestId }
       );
     }
 
-    // C. Authentication Routes
-    if (path.startsWith('/api/v1/auth/')) {
-      return this.handleAuthRoute(req, path, method, requestId);
+    // C. Better Auth Routes (/api/v1/auth/*)
+    // Proxied directly to Better Auth running on the Hostinger Node.js daemon.
+    if (path === '/api/v1/auth' || path.startsWith('/api/v1/auth/')) {
+      return this.proxyToHostingerMicroservice(req, null, requestId);
     }
 
-    // D. Extract Auth Context for Protected Routes
-    const token = extractAuthToken(req);
-    const currentUser: AuthUser | null = token
-      ? verifySessionToken(token, this.env.SESSION_SECRET || 'secret')
-      : null;
+    // D. Verify Better Auth Session for Protected & Session-Aware Routes
+    const authConfig = {
+      dbServiceUrl: this.env.DB_SERVICE_URL || 'http://localhost:4000',
+      dbServiceSecret: this.env.DB_SERVICE_SECRET || '',
+    };
 
-    // E. Protected Admin Routes
+    // E. Protected Admin Routes (Require ADMIN or EDITOR via Better Auth)
     if (path.startsWith('/api/v1/admin/')) {
-      // Require Admin or Editor role
-      if (!currentUser || !requireRole(currentUser, ['ADMIN', 'EDITOR'])) {
+      const session = await getBetterAuthSession(req, authConfig, requestId);
+      if (!session) {
         return createErrorResponse(
           'UNAUTHORIZED',
-          'Access denied. Valid administrative credentials required.',
+          'Access denied. Valid Better Auth session required.',
           401,
           null,
           { requestId }
         );
       }
 
-      // Proxy or forward to the Hostinger Node.js Database Microservice
-      return this.proxyToHostingerMicroservice(req, currentUser, requestId);
+      if (!requireRole(session, ['ADMIN', 'EDITOR'])) {
+        return createErrorResponse(
+          'FORBIDDEN',
+          'Insufficient permissions. Administrative role required.',
+          403,
+          null,
+          { requestId }
+        );
+      }
+
+      return this.proxyToHostingerMicroservice(req, session, requestId);
     }
 
-    // F. Public Reader APIs (Used by Expo React Native mobile client)
-    if (path.startsWith('/api/v1/books')) {
-      return this.proxyToHostingerMicroservice(req, currentUser, requestId);
+    // F. Protected Reader Sync Routes (Require any authenticated Better Auth user)
+    if (path.startsWith('/api/v1/reader/')) {
+      const session = await getBetterAuthSession(req, authConfig, requestId);
+      if (!session) {
+        return createErrorResponse(
+          'UNAUTHORIZED',
+          'Authentication required to access reader bookmarks, highlights, and progress.',
+          401,
+          null,
+          { requestId }
+        );
+      }
+
+      return this.proxyToHostingerMicroservice(req, session, requestId);
+    }
+
+    // G. Public Reader Catalog APIs (Used by Expo React Native mobile client)
+    if (path === '/api/v1/books' || path.startsWith('/api/v1/books/')) {
+      const session = await getBetterAuthSession(req, authConfig, requestId);
+      return this.proxyToHostingerMicroservice(req, session, requestId);
     }
 
     // 404 Route Not Found
@@ -160,109 +206,66 @@ export class ApiGateway {
     );
   }
 
-  private async handleAuthRoute(req: Request, path: string, method: string, requestId: string): Promise<Response> {
-    if (path === '/api/v1/auth/login' && method === 'POST') {
-      try {
-        const body = (await req.json()) as any;
-        const { email, password } = body;
-
-        if (!email || !password) {
-          return createErrorResponse('VALIDATION_ERROR', 'Email and password required', 400, null, { requestId });
-        }
-
-        // Mock verification for gateway stub / proxy to auth service
-        const user: AuthUser = {
-          id: 'usr-admin-01',
-          name: email.split('@')[0],
-          email,
-          role: email.includes('admin') ? 'ADMIN' : 'USER',
-        };
-
-        const sessionToken = btoa(JSON.stringify(user));
-
-        return createSuccessResponse(
-          {
-            user,
-            token: sessionToken,
-            expiresIn: 86400,
-          },
-          { requestId }
-        );
-      } catch {
-        return createErrorResponse('INVALID_JSON', 'Malformed JSON in request body', 400, null, { requestId });
-      }
-    }
-
-    if (path === '/api/v1/auth/me' && method === 'GET') {
-      const token = extractAuthToken(req);
-      const user = token ? verifySessionToken(token, this.env.SESSION_SECRET || 'secret') : null;
-      if (!user) {
-        return createErrorResponse('UNAUTHORIZED', 'Not authenticated', 401, null, { requestId });
-      }
-      return createSuccessResponse({ user }, { requestId });
-    }
-
-    if (path === '/api/v1/auth/logout' && method === 'POST') {
-      return createSuccessResponse({ message: 'Logged out successfully' }, { requestId });
-    }
-
-    return createErrorResponse('NOT_FOUND', 'Auth endpoint not found', 404, null, { requestId });
-  }
-
   /**
-   * Forward verified requests to the Hostinger Node.js Database Microservice
+   * Forward verified requests to the Hostinger Node.js Database & Better Auth Microservice
    * using secure mutual pre-shared secret authentication.
+   * Strips any untrusted client-provided identity headers before attaching verified values.
    */
   private async proxyToHostingerMicroservice(
     req: Request,
-    user: AuthUser | null,
+    session: BetterAuthSessionContext | null,
     requestId: string
   ): Promise<Response> {
+    if (!this.env.DB_SERVICE_SECRET) {
+      return createErrorResponse(
+        'GATEWAY_MISCONFIGURED',
+        'Upstream bridge secret is not configured on the API Gateway.',
+        503,
+        null,
+        { requestId }
+      );
+    }
+
     const url = new URL(req.url);
-    const targetServiceUrl = this.env.DB_SERVICE_URL || 'http://localhost:4000';
+    const targetServiceUrl = (this.env.DB_SERVICE_URL || 'http://localhost:4000').replace(/\/$/, '');
 
     try {
       const forwardHeaders = new Headers(req.headers);
-      forwardHeaders.set('X-Worker-Authorization', `Bearer ${this.env.DB_SERVICE_SECRET || 'dev_secret'}`);
-      forwardHeaders.set('X-Request-Id', requestId);
-      if (user) {
-        forwardHeaders.set('X-Auth-User-Id', user.id);
-        forwardHeaders.set('X-Auth-User-Role', user.role);
-        forwardHeaders.set('X-Auth-User-Email', user.email);
+
+      // Security: never allow external callers to spoof internal gateway identity headers
+      for (const headerName of INTERNAL_IDENTITY_HEADERS) {
+        forwardHeaders.delete(headerName);
       }
 
-      // Check if DB service URL is live/configured
+      forwardHeaders.set('X-Worker-Authorization', `Bearer ${this.env.DB_SERVICE_SECRET}`);
+      forwardHeaders.set('X-Request-Id', requestId);
+
+      if (session?.user) {
+        forwardHeaders.set('X-Auth-User-Id', session.user.id);
+        forwardHeaders.set('X-Auth-User-Role', session.user.role);
+        forwardHeaders.set('X-Auth-User-Email', session.user.email);
+        forwardHeaders.set('X-Auth-Session-Id', session.session.id);
+      }
+
       const targetUrl = `${targetServiceUrl}${url.pathname}${url.search}`;
-      
+
       const upstreamResponse = await fetch(targetUrl, {
         method: req.method,
         headers: forwardHeaders,
-        body: req.method !== 'GET' && req.method !== 'HEAD' ? await req.clone().text() : undefined,
-      }).catch(() => null);
+        body: req.method !== 'GET' && req.method !== 'HEAD' ? await req.clone().arrayBuffer() : undefined,
+      });
 
-      if (upstreamResponse) {
-        return new Response(upstreamResponse.body, {
-          status: upstreamResponse.status,
-          headers: upstreamResponse.headers,
-        });
-      }
-
-      // In local development or standalone edge sandbox without separate port 4000:
-      // Return structured response acknowledging gateway routing success
-      return createSuccessResponse(
-        {
-          dispatchedTo: targetUrl,
-          service: 'Hostinger Node.js Microservice',
-          status: 'PROXIED_LOCALLY',
-          path: url.pathname,
-          method: req.method,
-        },
-        { requestId }
-      );
-    } catch (err: any) {
+      return new Response(upstreamResponse.body, {
+        status: upstreamResponse.status,
+        statusText: upstreamResponse.statusText,
+        headers: new Headers(upstreamResponse.headers),
+      });
+    } catch (err: unknown) {
       return createErrorResponse(
         'UPSTREAM_SERVICE_ERROR',
-        `Failed communicating with Hostinger Database Microservice: ${err.message}`,
+        `Failed communicating with Hostinger Microservice: ${
+          err instanceof Error ? err.message : 'Unknown upstream error'
+        }`,
         502,
         null,
         { requestId }
