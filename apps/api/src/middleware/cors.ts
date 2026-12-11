@@ -49,7 +49,7 @@ export function applyCorsHeaders(
   newHeaders.set('Vary', 'Origin');
   newHeaders.set(
     'Access-Control-Expose-Headers',
-    'X-Request-Id, X-RateLimit-Limit, X-RateLimit-Remaining, set-auth-token'
+    'X-Request-Id, X-RateLimit-Limit, X-RateLimit-Remaining, X-Redirect-To, set-auth-token'
   );
 
   if (matchedOrigin) {

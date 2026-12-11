@@ -6,6 +6,7 @@
   "compatibility_flags": ["nodejs_compat"],
   "vars": {
     "ENVIRONMENT": "production",
-    "API_VERSION": "v1"
+    "API_VERSION": "v1",
+    "CONTACT_PAGE_URL": "/contact"
   }
 }

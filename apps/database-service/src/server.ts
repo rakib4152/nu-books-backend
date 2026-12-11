@@ -15,6 +15,11 @@ import crypto from 'node:crypto';
 import express, { Request, Response, NextFunction } from 'express';
 import { toNodeHandler } from 'better-auth/node';
 import { auth } from './auth';
+import {
+  enforceSubjectYearAccess,
+  buildContactRedirectUrls,
+  resolveSafeContactBaseUrl,
+} from './middleware/subject-year-guard';
 import { db } from '../../../src/lib/database';
 
 const app = express();
@@ -444,6 +449,87 @@ app.post('/api/v1/admin/access/revoke', (req: Request, res: Response): void => {
   }
 });
 
+// Subject-Year Enrollment Management (Controls which Subject + Year a reader may enter)
+app.get('/api/v1/admin/access/subject-years', (req: Request, res: Response) => {
+  try {
+    const userId = typeof req.query.userId === 'string' ? req.query.userId : undefined;
+    const list = userId
+      ? db.subjectYearEnrollments.filter(e => e.userId === userId)
+      : db.subjectYearEnrollments;
+    res.json({ success: true, data: list, meta: { total: list.length } });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: { code: 'ENROLLMENT_FETCH_ERROR', message: err.message } });
+  }
+});
+
+app.post('/api/v1/admin/access/subject-years/grant', (req: Request, res: Response): void => {
+  try {
+    const { userId, subjectYearId, expiresAt } = req.body;
+    if (!userId || !subjectYearId) {
+      res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'userId and subjectYearId required' } });
+      return;
+    }
+    const enrollment = db.grantSubjectYearEnrollment({ userId, subjectYearId, expiresAt });
+    res.status(201).json({ success: true, data: enrollment });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: { code: 'ENROLLMENT_GRANT_ERROR', message: err.message } });
+  }
+});
+
+app.post('/api/v1/admin/access/subject-years/revoke', (req: Request, res: Response): void => {
+  try {
+    const { enrollmentId } = req.body;
+    if (!enrollmentId) {
+      res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'enrollmentId required' } });
+      return;
+    }
+    const revoked = db.revokeSubjectYearEnrollment(enrollmentId);
+    res.json({ success: true, data: revoked });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: { code: 'ENROLLMENT_REVOKE_ERROR', message: err.message } });
+  }
+});
+
+// Internal Gateway Verification Endpoint (called by Cloudflare Worker subject-year-guard middleware)
+app.get('/api/v1/internal/access/verify-subject-year', (req: Request, res: Response): void => {
+  const userId = typeof req.query.userId === 'string' ? req.query.userId : '';
+  const userRole = typeof req.query.userRole === 'string' ? req.query.userRole : 'USER';
+  const subjectYearId = typeof req.query.subjectYearId === 'string' ? req.query.subjectYearId : undefined;
+  const subjectId = typeof req.query.subjectId === 'string' ? req.query.subjectId : undefined;
+  const rawYear = typeof req.query.year === 'string' ? Number(req.query.year) : undefined;
+  const year = rawYear !== undefined && Number.isInteger(rawYear) ? rawYear : undefined;
+  const bookId = typeof req.query.bookId === 'string' ? req.query.bookId : undefined;
+  const chapterId = typeof req.query.chapterId === 'string' ? req.query.chapterId : undefined;
+
+  if (!userId && userRole !== 'ADMIN' && userRole !== 'EDITOR') {
+    res.status(400).json({
+      success: false,
+      error: { code: 'VALIDATION_ERROR', message: 'userId is required to verify subject-year access' },
+    });
+    return;
+  }
+
+  const decision = db.checkUserSubjectYearAccess({
+    userId,
+    userRole,
+    subjectYearId,
+    subjectId,
+    year,
+    bookId,
+    chapterId,
+  });
+
+  const redirectInfo = decision.allowed ? null : buildContactRedirectUrls(decision);
+  res.json({
+    success: true,
+    data: {
+      ...decision,
+      redirectTo: redirectInfo?.redirectTo ?? null,
+      contactUrl: redirectInfo?.contactUrl ?? null,
+    },
+  });
+});
+
 // -------------------------------------------------------------
 // 7. STATS & AUDIT LOGS
 // -------------------------------------------------------------
@@ -465,34 +551,174 @@ app.get('/api/v1/admin/audit-logs', (req: Request, res: Response) => {
 });
 
 // -------------------------------------------------------------
-// 8. PUBLIC READER SERVICE (Consumed by Expo React Native Reader App)
+// 8. PUBLIC & READER SERVICES (Guarded by Subject-Year Cross-Year Access Middleware)
 // -------------------------------------------------------------
-app.get('/api/v1/books', (req: Request, res: Response) => {
-  try {
-    const published = db.getBooks().filter(b => b.status === 'PUBLISHED');
-    res.json({ success: true, data: published, meta: { total: published.length } });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: { code: 'READER_BOOKS_ERROR', message: err.message } });
-  }
+
+// Contact Page Endpoint (Destination when cross-year access is blocked)
+app.get('/api/v1/contact', (req: Request, res: Response) => {
+  res.json({
+    success: true,
+    data: {
+      title: 'Contact Support to Unlock Another Year',
+      message:
+        'Your account is currently scoped to your enrolled Subject & Year. Contact our support team to upgrade or add access to another academic year.',
+      contactPageUrl: resolveSafeContactBaseUrl(),
+      supportEmail: 'support@foliopress.io',
+      context: {
+        reason: typeof req.query.reason === 'string' ? req.query.reason : null,
+        subject: typeof req.query.subject === 'string' ? req.query.subject : null,
+        requestedYear: typeof req.query.requestedYear === 'string' ? req.query.requestedYear : null,
+        allowedYears: typeof req.query.allowedYears === 'string' ? req.query.allowedYears : null,
+      },
+    },
+  });
 });
 
-app.get('/api/v1/books/:id', (req: Request, res: Response): void => {
-  const book = db.getBookById(req.params.id);
-  if (!book || book.status !== 'PUBLISHED') {
-    res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Published book not found' } });
-    return;
+// Reader Subject-Year Entry Routes (Strictly enforces same-subject cross-year isolation)
+app.get(
+  '/api/v1/subjects/:subjectId/years/:year',
+  enforceSubjectYearAccess({ requireAuth: true }),
+  (req: Request, res: Response): void => {
+    const target = db.resolveTargetSubjectYear({
+      subjectId: req.params.subjectId,
+      year: Number(req.params.year),
+    });
+    if (!target || !target.subjectYearId) {
+      res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Subject year not found' } });
+      return;
+    }
+    const books = db.getBooks().filter(b => b.subjectYearId === target.subjectYearId && b.status === 'PUBLISHED');
+    res.json({ success: true, data: { ...target, books }, meta: { totalBooks: books.length } });
   }
-  res.json({ success: true, data: book });
-});
+);
 
-app.get('/api/v1/books/:id/chapters', (req: Request, res: Response) => {
-  try {
-    const tree = db.getChapterTree(req.params.id);
-    res.json({ success: true, data: tree });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: { code: 'READER_CHAPTERS_ERROR', message: err.message } });
+app.get(
+  '/api/v1/subjects/:subjectId/years/:year/books',
+  enforceSubjectYearAccess({ requireAuth: true }),
+  (req: Request, res: Response): void => {
+    const target = db.resolveTargetSubjectYear({
+      subjectId: req.params.subjectId,
+      year: Number(req.params.year),
+    });
+    if (!target || !target.subjectYearId) {
+      res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Subject year not found' } });
+      return;
+    }
+    const books = db.getBooks().filter(b => b.subjectYearId === target.subjectYearId && b.status === 'PUBLISHED');
+    res.json({ success: true, data: books, meta: { total: books.length } });
   }
-});
+);
+
+app.get(
+  '/api/v1/subject-years/:subjectYearId',
+  enforceSubjectYearAccess({ requireAuth: true }),
+  (req: Request, res: Response): void => {
+    const sy = db.getSubjectYears().find(y => y.id === req.params.subjectYearId);
+    if (!sy) {
+      res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'SubjectYear not found' } });
+      return;
+    }
+    const books = db.getBooks().filter(b => b.subjectYearId === sy.id && b.status === 'PUBLISHED');
+    res.json({ success: true, data: { ...sy, books }, meta: { totalBooks: books.length } });
+  }
+);
+
+app.get(
+  '/api/v1/subject-years/:subjectYearId/books',
+  enforceSubjectYearAccess({ requireAuth: true }),
+  (req: Request, res: Response): void => {
+    const sy = db.getSubjectYears().find(y => y.id === req.params.subjectYearId);
+    if (!sy) {
+      res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'SubjectYear not found' } });
+      return;
+    }
+    const books = db.getBooks().filter(b => b.subjectYearId === sy.id && b.status === 'PUBLISHED');
+    res.json({ success: true, data: books, meta: { total: books.length } });
+  }
+);
+
+// Public & Authenticated Book Catalog / Detail Routes
+app.get(
+  '/api/v1/books',
+  enforceSubjectYearAccess({ requireAuth: false }),
+  (req: Request, res: Response) => {
+    try {
+      let published = db.getBooks().filter(b => b.status === 'PUBLISHED');
+      const userId = typeof req.headers['x-auth-user-id'] === 'string' ? req.headers['x-auth-user-id'] : undefined;
+      const userRole = typeof req.headers['x-auth-user-role'] === 'string' ? req.headers['x-auth-user-role'] : 'USER';
+
+      // When authenticated as a standard reader, scope catalog to their enrolled Subject-Year(s)
+      if (userId && userRole !== 'ADMIN' && userRole !== 'EDITOR') {
+        const allowedYearIds = new Set(db.getUserActiveSubjectYears(userId).map(sy => sy.id));
+        if (allowedYearIds.size > 0) {
+          published = published.filter(b => allowedYearIds.has(b.subjectYearId));
+        }
+      }
+
+      if (typeof req.query.subjectId === 'string') {
+        published = published.filter(b => b.subjectId === req.query.subjectId);
+      }
+      if (typeof req.query.subjectYearId === 'string') {
+        published = published.filter(b => b.subjectYearId === req.query.subjectYearId);
+      }
+      if (typeof req.query.year === 'string') {
+        published = published.filter(b => b.year === Number(req.query.year));
+      }
+
+      res.json({ success: true, data: published, meta: { total: published.length } });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: { code: 'READER_BOOKS_ERROR', message: err.message } });
+    }
+  }
+);
+
+app.get(
+  '/api/v1/books/:id',
+  enforceSubjectYearAccess({ requireAuth: false, bookIdParam: 'id' }),
+  (req: Request, res: Response): void => {
+    const book = db.getBookById(req.params.id);
+    if (!book || book.status !== 'PUBLISHED') {
+      res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Published book not found' } });
+      return;
+    }
+    res.json({ success: true, data: book });
+  }
+);
+
+app.get(
+  '/api/v1/books/:id/chapters',
+  enforceSubjectYearAccess({ requireAuth: false, bookIdParam: 'id' }),
+  (req: Request, res: Response): void => {
+    try {
+      const book = db.getBookById(req.params.id);
+      if (!book || book.status !== 'PUBLISHED') {
+        res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Published book not found' } });
+        return;
+      }
+      const tree = db.getChapterTree(req.params.id);
+      res.json({ success: true, data: tree });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: { code: 'READER_CHAPTERS_ERROR', message: err.message } });
+    }
+  }
+);
+
+// Authenticated Reader Data Routes (Guarded by Subject-Year Access Middleware)
+app.all(
+  /^\/api\/v1\/reader\/(progress|bookmarks|highlights)(\/.*)?$/,
+  enforceSubjectYearAccess({ requireAuth: true }),
+  (req: Request, res: Response) => {
+    res.json({
+      success: true,
+      data: {
+        resource: req.path,
+        method: req.method,
+        userId: req.headers['x-auth-user-id'] || null,
+        status: 'SYNCED',
+      },
+    });
+  }
+);
 
 // Start Server helper
 export function startDatabaseService(port: number = PORT) {

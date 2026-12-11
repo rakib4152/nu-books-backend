@@ -91,6 +91,63 @@ export function runTests(): { passed: number; failed: number; results: Array<{ n
     results.push({ name: 'Entitlement authorization enforcement validates paid books', ok: false, error: err.message });
   }
 
+  // Test 5: Subject-Year Cross-Year Access Guard & Contact Page Redirect
+  try {
+    // usr-reader-01 is enrolled in English 2025 (sy-eng-2025)
+    const allowedOwnYear = db.checkUserSubjectYearAccess({
+      userId: 'usr-reader-01',
+      userRole: 'USER',
+      subjectId: 'sub-eng',
+      year: 2025,
+    });
+    if (!allowedOwnYear.allowed) {
+      throw new Error('Expected reader enrolled in English 2025 to access English 2025');
+    }
+
+    // Attempting to enter English 2026 (another year of the same subject) must be denied
+    const blockedOtherYear = db.checkUserSubjectYearAccess({
+      userId: 'usr-reader-01',
+      userRole: 'USER',
+      subjectId: 'sub-eng',
+      year: 2026,
+    });
+    if (blockedOtherYear.allowed || blockedOtherYear.code !== 'CROSS_YEAR_ACCESS_DENIED') {
+      throw new Error(`Expected CROSS_YEAR_ACCESS_DENIED, got ${blockedOtherYear.code}`);
+    }
+
+    // Attempting to open a book from English 2026 must also be blocked
+    const blockedBook = db.checkUserSubjectYearAccess({
+      userId: 'usr-reader-01',
+      userRole: 'USER',
+      bookId: 'bk-eng-exam-2026',
+    });
+    if (blockedBook.allowed || blockedBook.code !== 'CROSS_YEAR_ACCESS_DENIED') {
+      throw new Error(`Expected book in another year to be blocked, got ${blockedBook.code}`);
+    }
+
+    // Admin bypasses cross-year restriction
+    const adminBypass = db.checkUserSubjectYearAccess({
+      userId: 'usr-admin-01',
+      userRole: 'ADMIN',
+      subjectId: 'sub-eng',
+      year: 2026,
+    });
+    if (!adminBypass.allowed) {
+      throw new Error('Expected ADMIN to bypass cross-year restriction');
+    }
+
+    results.push({
+      name: 'Subject-Year Guard blocks cross-year entry for readers and allows enrolled year & admins',
+      ok: true,
+    });
+  } catch (err: any) {
+    results.push({
+      name: 'Subject-Year Guard blocks cross-year entry for readers and allows enrolled year & admins',
+      ok: false,
+      error: err.message,
+    });
+  }
+
   const passed = results.filter(r => r.ok).length;
   const failed = results.filter(r => !r.ok).length;
   return { passed, failed, results };

@@ -57,12 +57,13 @@ model User {
   role            Role              @default(USER)
   sessions        Session[]
   accounts        Account[]
-  bookmarks       Bookmark[]
-  highlights      Highlight[]
-  readingProgress ReadingProgress[]
-  entitlements    Entitlement[]
-  createdAt       DateTime          @default(now())
-  updatedAt       DateTime          @updatedAt
+  bookmarks              Bookmark[]
+  highlights             Highlight[]
+  readingProgress        ReadingProgress[]
+  entitlements           Entitlement[]
+  subjectYearEnrollments SubjectYearEnrollment[]
+  createdAt              DateTime                @default(now())
+  updatedAt              DateTime                @updatedAt
 
   @@index([role])
   @@index([createdAt])
@@ -137,11 +138,12 @@ model SubjectYear {
   id        String   @id @default(uuid()) @db.VarChar(36)
   subjectId String   @db.VarChar(36)
   subject   Subject  @relation(fields: [subjectId], references: [id], onDelete: Cascade)
-  year      Int
-  sortOrder Int      @default(0)
-  books     Book[]
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  year        Int
+  sortOrder   Int                     @default(0)
+  books       Book[]
+  enrollments SubjectYearEnrollment[]
+  createdAt   DateTime                @default(now())
+  updatedAt   DateTime                @updatedAt
 
   @@unique([subjectId, year], name: "subject_year_unique")
   @@index([subjectId, sortOrder])
@@ -315,6 +317,22 @@ model Entitlement {
   @@index([userId])
   @@index([bookId])
   @@map("entitlements")
+}
+
+model SubjectYearEnrollment {
+  id            String            @id @default(uuid()) @db.VarChar(36)
+  userId        String            @db.VarChar(36)
+  user          User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  subjectYearId String            @db.VarChar(36)
+  subjectYear   SubjectYear       @relation(fields: [subjectYearId], references: [id], onDelete: Cascade)
+  status        EntitlementStatus @default(ACTIVE)
+  enrolledAt    DateTime          @default(now())
+  expiresAt     DateTime?
+
+  @@unique([userId, subjectYearId])
+  @@index([userId])
+  @@index([subjectYearId])
+  @@map("subject_year_enrollments")
 }
 
 model AuditLog {

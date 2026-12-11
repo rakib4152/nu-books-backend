@@ -15,6 +15,7 @@ import {
   requireRole,
   BetterAuthSessionContext,
 } from './middleware/better-auth';
+import { enforceGatewaySubjectYearAccess } from './middleware/subject-year-guard';
 import { createSuccessResponse, createErrorResponse } from './middleware/error-handler';
 
 export interface Env {
@@ -24,6 +25,7 @@ export interface Env {
   DB_SERVICE_SECRET: string;
   BETTER_AUTH_URL?: string;
   AUTH_ALLOWED_ORIGINS?: string;
+  CONTACT_PAGE_URL?: string;
   R2_PDF_BUCKET?: unknown;
 }
 
@@ -128,8 +130,10 @@ export class ApiGateway {
             { name: 'PDF Processing Service', prefix: '/api/v1/admin/processing-jobs' },
             { name: 'Chapter Service', prefix: '/api/v1/admin/chapters' },
             { name: 'Access & Entitlements Service', prefix: '/api/v1/admin/access' },
+            { name: 'Reader Subject-Year Service (Guarded)', prefix: '/api/v1/subjects/:subjectId/years/:year' },
             { name: 'Reader Data Service (Expo RN)', prefix: '/api/v1/reader' },
             { name: 'Public Reader Catalog (Expo RN)', prefix: '/api/v1/books' },
+            { name: 'Contact Support Service', prefix: '/api/v1/contact' },
           ],
         },
         { requestId }
@@ -142,10 +146,19 @@ export class ApiGateway {
       return this.proxyToHostingerMicroservice(req, null, requestId);
     }
 
-    // D. Verify Better Auth Session for Protected & Session-Aware Routes
+    // C2. Public Contact Page Endpoint (Destination for cross-year access denials)
+    if (path === '/api/v1/contact' || path.startsWith('/api/v1/contact/')) {
+      return this.proxyToHostingerMicroservice(req, null, requestId);
+    }
+
+    // D. Shared Upstream Config for Better Auth & Subject-Year Guard
     const authConfig = {
       dbServiceUrl: this.env.DB_SERVICE_URL || 'http://localhost:4000',
       dbServiceSecret: this.env.DB_SERVICE_SECRET || '',
+    };
+    const subjectYearGuardConfig = {
+      ...authConfig,
+      contactPageUrl: this.env.CONTACT_PAGE_URL || '/contact',
     };
 
     // E. Protected Admin Routes (Require ADMIN or EDITOR via Better Auth)
@@ -174,7 +187,33 @@ export class ApiGateway {
       return this.proxyToHostingerMicroservice(req, session, requestId);
     }
 
-    // F. Protected Reader Sync Routes (Require any authenticated Better Auth user)
+    // F. Protected Reader Subject-Year Routes (Enforces Cross-Year Lock -> Contact Page)
+    if (path.startsWith('/api/v1/subjects/') || path.startsWith('/api/v1/subject-years/')) {
+      const session = await getBetterAuthSession(req, authConfig, requestId);
+      if (!session) {
+        return createErrorResponse(
+          'UNAUTHORIZED',
+          'Sign in with Better Auth to access subject-year content.',
+          401,
+          null,
+          { requestId }
+        );
+      }
+
+      const guardDenial = await enforceGatewaySubjectYearAccess(
+        req,
+        session,
+        subjectYearGuardConfig,
+        requestId
+      );
+      if (guardDenial) {
+        return guardDenial;
+      }
+
+      return this.proxyToHostingerMicroservice(req, session, requestId);
+    }
+
+    // G. Protected Reader Sync Routes (Require authenticated Better Auth user + Cross-Year Guard)
     if (path.startsWith('/api/v1/reader/')) {
       const session = await getBetterAuthSession(req, authConfig, requestId);
       if (!session) {
@@ -187,12 +226,34 @@ export class ApiGateway {
         );
       }
 
+      const guardDenial = await enforceGatewaySubjectYearAccess(
+        req,
+        session,
+        subjectYearGuardConfig,
+        requestId
+      );
+      if (guardDenial) {
+        return guardDenial;
+      }
+
       return this.proxyToHostingerMicroservice(req, session, requestId);
     }
 
-    // G. Public Reader Catalog APIs (Used by Expo React Native mobile client)
+    // H. Public & Authenticated Reader Catalog / Book APIs (Cross-Year Guarded for Signed-in Readers)
     if (path === '/api/v1/books' || path.startsWith('/api/v1/books/')) {
       const session = await getBetterAuthSession(req, authConfig, requestId);
+      if (session) {
+        const guardDenial = await enforceGatewaySubjectYearAccess(
+          req,
+          session,
+          subjectYearGuardConfig,
+          requestId
+        );
+        if (guardDenial) {
+          return guardDenial;
+        }
+      }
+
       return this.proxyToHostingerMicroservice(req, session, requestId);
     }
 

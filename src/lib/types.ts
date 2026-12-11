@@ -125,6 +125,20 @@ export interface Entitlement {
   paymentReference?: string;
 }
 
+export interface SubjectYearEnrollment {
+  id: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  subjectId: string;
+  subjectName: string;
+  subjectYearId: string;
+  year: number;
+  status: EntitlementStatus;
+  enrolledAt: string;
+  expiresAt?: string | null;
+}
+
 export interface AuditLog {
   id: string;
   actorId?: string;

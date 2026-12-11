@@ -115,6 +115,20 @@ The system is decomposed into a lightweight Edge API Gateway and an upstream Nod
   - **Next.js Admin Dashboard:** Uses Better Auth HttpOnly cookies (`better-auth.session_token`) with explicit allowlisted CORS origins (`credentials: 'include'`).
   - **Expo React Native Reader App:** Uses the Better Auth `bearer()` plugin (`set-auth-token` response header on sign-in, sent as `Authorization: Bearer <token>` on API calls).
 
+### 2.3 Subject-Year Cross-Year Access Guard Middleware (Contact Page Redirect)
+
+Users enrolled in a specific `Subject` + `Year` (e.g., `English / 2025`) are strictly prevented from entering another `Year` (e.g., `English / 2026`) across all reader APIs. Any unauthorized cross-year attempt automatically directs the user to the **Contact Page** (`CONTACT_PAGE_URL`, default `/contact`).
+
+- **Dual-Layer Enforcement:**
+  1. **Cloudflare Worker API Gateway (`apps/api/src/middleware/subject-year-guard.ts`):** Extracts target `subjectId`, `year`, `subjectYearId`, `bookId`, or `chapterId` from path params, query params, or JSON body and verifies enrollment via `GET /api/v1/internal/access/verify-subject-year` before forwarding. Fails closed if verification is unavailable.
+  2. **Hostinger Node.js Daemon (`apps/database-service/src/middleware/subject-year-guard.ts`):** Enforces the same rule directly as Express middleware (`enforceSubjectYearAccess`) on `/api/v1/subjects/:subjectId/years/:year*`, `/api/v1/subject-years/:subjectYearId*`, `/api/v1/books*`, and `/api/v1/reader/*`.
+- **Role Rules:**
+  - `ADMIN` and `EDITOR` bypass reader year restrictions.
+  - `USER` access is resolved from `subject_year_enrollments` (`0003_subject_year_enrollments`) and active `entitlements`.
+- **Contact Page Redirect Contract:**
+  - **Browser / HTML navigation (`Accept: text/html` without `application/json`, or `?redirect=true`):** Responds with **HTTP `302 Found`** and `Location: <CONTACT_PAGE_URL>?reason=cross_year_restricted&subject=...&requestedYear=...&allowedYears=...`.
+  - **REST / SPA / Expo React Native clients:** Responds with **HTTP `403 Forbidden`**, header `X-Redirect-To: <CONTACT_PAGE_URL>?...`, and JSON body containing `error.code = "CROSS_YEAR_ACCESS_DENIED"`, `error.action = "REDIRECT_CONTACT"`, `error.redirectTo`, and `error.contactUrl`.
+
 ---
 
 ## 3. Cloudflare Workers to Hostinger MySQL Connectivity Protocol
@@ -606,25 +620,33 @@ All endpoints are exposed under `/api/v1` through the Cloudflare Worker API Gate
 | `GET` | `/api/v1/admin/processing-jobs` | Admin/Editor | Lists all extraction jobs and failure diagnostics. |
 | `POST` | `/api/v1/admin/processing-jobs/:id/retry` | Admin | Retries a failed extraction job. |
 
-#### Access & Entitlements (Admin)
+#### Access, Enrollments & Subject-Year Scoping (Admin)
 | Method | Endpoint | Auth | Description |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/v1/admin/access/entitlements` | Admin | Lists active paid book licenses. |
 | `POST` | `/api/v1/admin/access/grant` | Admin | Grants manual book access `{ userId, bookId }`. |
 | `POST` | `/api/v1/admin/access/revoke` | Admin | Revokes access `{ entitlementId }`. |
+| `GET` | `/api/v1/admin/access/subject-years` | Admin | Lists user Subject-Year enrollments (optional `?userId=...`). |
+| `POST` | `/api/v1/admin/access/subject-years/grant` | Admin | Enrolls a user into a specific Subject + Year `{ userId, subjectYearId }`. |
+| `POST` | `/api/v1/admin/access/subject-years/revoke` | Admin | Revokes a Subject-Year enrollment `{ enrollmentId }`. |
 
-#### Public Reader Service (Expo React Native Client)
+#### Public & Guarded Reader Service (Expo React Native & Web Reader)
 | Method | Endpoint | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/v1/books` | Public | Returns published books catalog. |
-| `GET` | `/api/v1/books/:id` | Public | Returns book details and pricing. |
-| `GET` | `/api/v1/books/:id/chapters` | Optional User | Returns complete chapter hierarchy tree for reading. |
-| `GET` | `/api/v1/reader/progress` | User Token | Returns reading position and percentage. |
-| `POST` | `/api/v1/reader/progress` | User Token | Saves page progression `{ bookId, currentPage, percent }`. |
-| `GET` | `/api/v1/reader/bookmarks` | User Token | Retrieves user's bookmarks for a book. |
-| `POST` | `/api/v1/reader/bookmarks` | User Token | Creates a bookmark `{ bookId, pageIndex, title }`. |
-| `GET` | `/api/v1/reader/highlights` | User Token | Retrieves highlights and notes. |
-| `POST` | `/api/v1/reader/highlights` | User Token | Creates highlight `{ bookId, pageIndex, textSnippet, color }`. |
+| `GET` | `/api/v1/contact` | Public | Support contact payload used as destination when cross-year access is denied. |
+| `GET` | `/api/v1/subjects/:subjectId/years/:year` | User (Guarded) | Enters a specific Subject + Year; redirects to Contact Page if user is locked to another year. |
+| `GET` | `/api/v1/subjects/:subjectId/years/:year/books` | User (Guarded) | Lists books in a Subject + Year; redirects to Contact Page on cross-year attempt. |
+| `GET` | `/api/v1/subject-years/:subjectYearId` | User (Guarded) | Fetches SubjectYear details; redirects to Contact Page on cross-year attempt. |
+| `GET` | `/api/v1/subject-years/:subjectYearId/books` | User (Guarded) | Lists books in a SubjectYear; redirects to Contact Page on cross-year attempt. |
+| `GET` | `/api/v1/books` | Optional User (Guarded) | Returns published catalog scoped to user's enrolled year(s); redirects to Contact Page if querying another year. |
+| `GET` | `/api/v1/books/:id` | Optional User (Guarded) | Returns book details; redirects to Contact Page if book belongs to another year. |
+| `GET` | `/api/v1/books/:id/chapters` | Optional User (Guarded) | Returns chapter tree; redirects to Contact Page if book belongs to another year. |
+| `GET` | `/api/v1/reader/progress` | User (Guarded) | Returns reading position (enforces Subject-Year guard). |
+| `POST` | `/api/v1/reader/progress` | User (Guarded) | Saves page progression `{ bookId, currentPage, percent }` (enforces Subject-Year guard). |
+| `GET` | `/api/v1/reader/bookmarks` | User (Guarded) | Retrieves user's bookmarks for a book (enforces Subject-Year guard). |
+| `POST` | `/api/v1/reader/bookmarks` | User (Guarded) | Creates a bookmark `{ bookId, pageIndex, title }` (enforces Subject-Year guard). |
+| `GET` | `/api/v1/reader/highlights` | User (Guarded) | Retrieves highlights and notes (enforces Subject-Year guard). |
+| `POST` | `/api/v1/reader/highlights` | User (Guarded) | Creates highlight `{ bookId, pageIndex, textSnippet, color }` (enforces Subject-Year guard). |
 
 ---
 

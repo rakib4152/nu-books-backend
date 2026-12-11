@@ -9,6 +9,7 @@ import {
   PdfProcessingJob,
   Subject,
   SubjectYear,
+  SubjectYearEnrollment,
   User,
 } from './types';
 import { parsePdfDocument, ExtractedChapter } from './pdf-parser';
@@ -33,6 +34,7 @@ export class RelationalDatabase {
   public chapters: Chapter[] = [];
   public processingJobs: PdfProcessingJob[] = [];
   public entitlements: Entitlement[] = [];
+  public subjectYearEnrollments: SubjectYearEnrollment[] = [];
   public auditLogs: AuditLog[] = [];
 
   private constructor() {
@@ -613,6 +615,36 @@ export class RelationalDatabase {
       },
     ];
 
+    // 8b. Subject-Year Enrollments (Scopes readers to their assigned Subject + Year)
+    this.subjectYearEnrollments = [
+      {
+        id: 'sye-01',
+        userId: 'usr-reader-01',
+        userName: 'Tariq Rahman',
+        userEmail: 'tariq.reader@student.ac.bd',
+        subjectId: 'sub-eng',
+        subjectName: 'English',
+        subjectYearId: 'sy-eng-2025',
+        year: 2025,
+        status: 'ACTIVE',
+        enrolledAt: '2026-03-15T14:00:00Z',
+        expiresAt: null,
+      },
+      {
+        id: 'sye-02',
+        userId: 'usr-reader-02',
+        userName: 'Nusrat Jahan',
+        userEmail: 'nusrat.j@readingapp.io',
+        subjectId: 'sub-ban',
+        subjectName: 'Bangla',
+        subjectYearId: 'sy-ban-2025',
+        year: 2025,
+        status: 'ACTIVE',
+        enrolledAt: '2026-04-20T09:30:00Z',
+        expiresAt: null,
+      },
+    ];
+
     // 9. Audit Logs
     this.auditLogs = [
       {
@@ -1182,6 +1214,240 @@ export class RelationalDatabase {
 
     this.addAuditLog('JOB_RETRIED', 'PdfProcessingJob', jobId, `Retried processing job (Attempt ${job.attempts}). Succeeded.`);
     return job;
+  }
+
+  // Subject-Year Enrollment & Cross-Year Access Enforcement
+  public getUserActiveSubjectYears(userId: string): SubjectYear[] {
+    const now = Date.now();
+    const allowedIds = new Set<string>();
+
+    // 1. Explicit SubjectYearEnrollment records
+    for (const enrollment of this.subjectYearEnrollments) {
+      if (enrollment.userId !== userId || enrollment.status !== 'ACTIVE') continue;
+      if (enrollment.expiresAt && new Date(enrollment.expiresAt).getTime() < now) continue;
+      allowedIds.add(enrollment.subjectYearId);
+    }
+
+    // 2. Derived from active book entitlements (User -> Entitlement -> Book -> SubjectYear)
+    for (const entitlement of this.entitlements) {
+      if (entitlement.userId !== userId || entitlement.status !== 'ACTIVE') continue;
+      if (entitlement.expiresAt && new Date(entitlement.expiresAt).getTime() < now) continue;
+      const book = this.books.find(b => b.id === entitlement.bookId);
+      if (book) {
+        allowedIds.add(book.subjectYearId);
+      }
+    }
+
+    return this.subjectYears
+      .filter(sy => allowedIds.has(sy.id))
+      .map(sy => {
+        const subject = this.subjects.find(s => s.id === sy.subjectId);
+        return {
+          ...sy,
+          subjectName: subject?.name || sy.subjectName || 'Subject',
+        };
+      });
+  }
+
+  public grantSubjectYearEnrollment(data: {
+    userId: string;
+    subjectYearId: string;
+    expiresAt?: string | null;
+  }): SubjectYearEnrollment {
+    const user = this.users.find(u => u.id === data.userId);
+    const sy = this.subjectYears.find(y => y.id === data.subjectYearId);
+    if (!user) throw new Error(`User ${data.userId} not found`);
+    if (!sy) throw new Error(`SubjectYear ${data.subjectYearId} not found`);
+    const subject = this.subjects.find(s => s.id === sy.subjectId);
+
+    const existing = this.subjectYearEnrollments.find(
+      e => e.userId === data.userId && e.subjectYearId === data.subjectYearId
+    );
+    if (existing) {
+      existing.status = 'ACTIVE';
+      existing.expiresAt = data.expiresAt ?? null;
+      this.addAuditLog(
+        'SUBJECT_YEAR_ENROLLMENT_REACTIVATED',
+        'SubjectYearEnrollment',
+        existing.id,
+        `Reactivated ${user.email} access to ${subject?.name || sy.subjectId} (${sy.year}).`
+      );
+      return existing;
+    }
+
+    const enrollment: SubjectYearEnrollment = {
+      id: `sye-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      userId: user.id,
+      userName: user.name,
+      userEmail: user.email,
+      subjectId: sy.subjectId,
+      subjectName: subject?.name || sy.subjectName || 'Subject',
+      subjectYearId: sy.id,
+      year: sy.year,
+      status: 'ACTIVE',
+      enrolledAt: new Date().toISOString(),
+      expiresAt: data.expiresAt ?? null,
+    };
+
+    this.subjectYearEnrollments.push(enrollment);
+    this.addAuditLog(
+      'SUBJECT_YEAR_ENROLLMENT_GRANTED',
+      'SubjectYearEnrollment',
+      enrollment.id,
+      `Enrolled ${user.email} into ${enrollment.subjectName} (${enrollment.year}).`
+    );
+    return enrollment;
+  }
+
+  public revokeSubjectYearEnrollment(enrollmentId: string): SubjectYearEnrollment {
+    const enrollment = this.subjectYearEnrollments.find(e => e.id === enrollmentId);
+    if (!enrollment) throw new Error(`SubjectYearEnrollment ${enrollmentId} not found`);
+    enrollment.status = 'REVOKED';
+    this.addAuditLog(
+      'SUBJECT_YEAR_ENROLLMENT_REVOKED',
+      'SubjectYearEnrollment',
+      enrollment.id,
+      `Revoked ${enrollment.userEmail} access to ${enrollment.subjectName} (${enrollment.year}).`
+    );
+    return enrollment;
+  }
+
+  public resolveTargetSubjectYear(target: {
+    subjectYearId?: string;
+    subjectId?: string;
+    year?: number;
+    bookId?: string;
+    chapterId?: string;
+  }): { subjectId: string; subjectName: string; subjectYearId: string; year: number } | null {
+    let sy: SubjectYear | undefined;
+
+    if (target.subjectYearId) {
+      sy = this.subjectYears.find(y => y.id === target.subjectYearId);
+    } else if (target.bookId) {
+      const book = this.books.find(b => b.id === target.bookId);
+      if (book) {
+        sy = this.subjectYears.find(y => y.id === book.subjectYearId);
+      }
+    } else if (target.chapterId) {
+      const chapter = this.chapters.find(c => c.id === target.chapterId);
+      if (chapter) {
+        const book = this.books.find(b => b.id === chapter.bookId);
+        if (book) {
+          sy = this.subjectYears.find(y => y.id === book.subjectYearId);
+        }
+      }
+    } else if (target.subjectId && target.year !== undefined && !Number.isNaN(target.year)) {
+      const subject = this.subjects.find(
+        s => s.id === target.subjectId || s.slug.toLowerCase() === target.subjectId?.toLowerCase()
+      );
+      if (subject) {
+        sy = this.subjectYears.find(y => y.subjectId === subject.id && y.year === target.year);
+        if (!sy) {
+          return {
+            subjectId: subject.id,
+            subjectName: subject.name,
+            subjectYearId: '',
+            year: target.year,
+          };
+        }
+      }
+    }
+
+    if (!sy) return null;
+    const subject = this.subjects.find(s => s.id === sy!.subjectId);
+    return {
+      subjectId: sy.subjectId,
+      subjectName: subject?.name || sy.subjectName || 'Subject',
+      subjectYearId: sy.id,
+      year: sy.year,
+    };
+  }
+
+  /**
+   * Evaluates whether a user may access a given Subject + Year target.
+   * Rule: Users enrolled in a subject for a specific year cannot enter another year;
+   * attempting to do so returns a denial directing the caller to the Contact Page.
+   */
+  public checkUserSubjectYearAccess(params: {
+    userId: string;
+    userRole?: string;
+    subjectYearId?: string;
+    subjectId?: string;
+    year?: number;
+    bookId?: string;
+    chapterId?: string;
+  }): {
+    allowed: boolean;
+    code: 'ALLOWED' | 'CROSS_YEAR_ACCESS_DENIED' | 'SUBJECT_YEAR_ACCESS_DENIED' | 'TARGET_NOT_FOUND';
+    reason: string;
+    subjectId?: string;
+    subjectName?: string;
+    subjectYearId?: string;
+    requestedYear?: number;
+    allowedYears?: number[];
+  } {
+    // Admins and Editors have unrestricted administrative access across all subjects and years
+    if (params.userRole === 'ADMIN' || params.userRole === 'EDITOR') {
+      return { allowed: true, code: 'ALLOWED', reason: 'ADMIN_BYPASS' };
+    }
+
+    const target = this.resolveTargetSubjectYear(params);
+    if (!target) {
+      return {
+        allowed: false,
+        code: 'TARGET_NOT_FOUND',
+        reason: 'Requested subject or year resource was not found.',
+      };
+    }
+
+    const activeSubjectYears = this.getUserActiveSubjectYears(params.userId);
+    const sameSubjectEnrollments = activeSubjectYears.filter(sy => sy.subjectId === target.subjectId);
+    const sameSubjectYears = sameSubjectEnrollments.map(sy => sy.year).sort((a, b) => a - b);
+
+    // Exact match: user is enrolled in this exact Subject + Year
+    const hasExactAccess = sameSubjectEnrollments.some(
+      sy => (target.subjectYearId && sy.id === target.subjectYearId) || sy.year === target.year
+    );
+
+    if (hasExactAccess) {
+      return {
+        allowed: true,
+        code: 'ALLOWED',
+        reason: 'ENROLLED_SUBJECT_YEAR',
+        subjectId: target.subjectId,
+        subjectName: target.subjectName,
+        subjectYearId: target.subjectYearId,
+        requestedYear: target.year,
+        allowedYears: sameSubjectYears,
+      };
+    }
+
+    // User belongs to this subject in a DIFFERENT year -> strictly block cross-year access
+    if (sameSubjectYears.length > 0) {
+      return {
+        allowed: false,
+        code: 'CROSS_YEAR_ACCESS_DENIED',
+        reason: `Your ${target.subjectName} access is limited to year ${sameSubjectYears.join(', ')}. Please contact us to unlock ${target.subjectName} ${target.year}.`,
+        subjectId: target.subjectId,
+        subjectName: target.subjectName,
+        subjectYearId: target.subjectYearId,
+        requestedYear: target.year,
+        allowedYears: sameSubjectYears,
+      };
+    }
+
+    // User is enrolled in another subject/year (or has no enrollment for this subject-year)
+    const allAllowedYears = Array.from(new Set(activeSubjectYears.map(sy => sy.year))).sort((a, b) => a - b);
+    return {
+      allowed: false,
+      code: 'SUBJECT_YEAR_ACCESS_DENIED',
+      reason: `You do not have access to ${target.subjectName} (${target.year}). Please contact support to enroll in this year.`,
+      subjectId: target.subjectId,
+      subjectName: target.subjectName,
+      subjectYearId: target.subjectYearId,
+      requestedYear: target.year,
+      allowedYears: allAllowedYears,
+    };
   }
 
   // Audit Logs

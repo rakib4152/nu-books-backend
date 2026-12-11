@@ -38,6 +38,31 @@ export interface SubjectYearDto {
   updatedAt: string;
 }
 
+export interface SubjectYearEnrollmentDto {
+  id: string;
+  userId: string;
+  userName?: string;
+  userEmail?: string;
+  subjectId: string;
+  subjectName?: string;
+  subjectYearId: string;
+  year: number;
+  status: EntitlementStatus;
+  enrolledAt: string;
+  expiresAt?: string | null;
+}
+
+export interface SubjectYearAccessDecision {
+  allowed: boolean;
+  code: 'ALLOWED' | 'CROSS_YEAR_ACCESS_DENIED' | 'SUBJECT_YEAR_ACCESS_DENIED' | 'TARGET_NOT_FOUND';
+  reason: string;
+  subjectId?: string;
+  subjectName?: string;
+  subjectYearId?: string;
+  requestedYear?: number;
+  allowedYears?: number[];
+}
+
 export interface ChapterDto {
   id: string;
   bookId: string;
