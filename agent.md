@@ -1,7 +1,8 @@
 # FolioPress — PDF Book Reader Backend & API Gateway Architecture Manual
 
-> **Document Version:** 1.0.0  
+> **Document Version:** 1.1.0  
 > **Target Environment:** Cloudflare Workers (API Gateway) + Hostinger Business Shared Hosting (Node.js Daemon & MySQL)  
+> **Authentication Service:** **Better Auth** (Sole Auth Service — Prisma MySQL Adapter + Bearer Plugin, mounted at `/api/v1/auth/*`)  
 > **Primary Classification Domain:** `Subject → Year → Book → PDF File → Chapter → Subchapter`  
 > **Author & Category Models:** **STRICTLY FORBIDDEN** (Subject is the sole taxonomic entity; No Author model exists).
 
@@ -95,6 +96,24 @@ The system is decomposed into a lightweight Edge API Gateway and an upstream Nod
 | **Access & Entitlements** | `/api/v1/admin/access` | Manages purchase grants, revoking licenses, verifying paid book access. |
 | **Reader Sync Service** | `/api/v1/reader/*` | High-frequency reader progress tracking, bookmarking, highlights for Expo RN. |
 | **Audit Service** | `/api/v1/admin/audit-logs` | Immutable logging of administrative actions and pipeline transitions. |
+
+### 2.2 Authentication Architecture (Better Auth — Mandatory & Exclusive)
+
+**Better Auth** is the sole authentication and session management service across the entire FolioPress platform. All custom login, JWT, and session services have been permanently removed and must never be reintroduced.
+
+- **Server Instance (`apps/database-service/src/auth.ts`):**
+  - Runs inside the Hostinger Node.js daemon with direct Prisma ORM access to Hostinger MySQL (`prismaAdapter(prisma, { provider: 'mysql' })`).
+  - Mounted at `/api/v1/auth/*` via `toNodeHandler(auth)` from `better-auth/node` **before** `express.json()` so Better Auth parses raw request streams cleanly.
+  - Persists identities and sessions in Better Auth's core MySQL tables (`users`, `sessions`, `accounts`, `verifications`) created in migration `0002_better_auth`.
+  - Uses `emailAndPassword` authentication and attaches `role` (`ADMIN`, `EDITOR`, `USER`) via `user.additionalFields.role` with `input: false` to prevent privilege escalation on sign-up.
+  - Enables the `bearer()` plugin (`better-auth/plugins`) so both browser cookies and mobile Bearer tokens are supported natively.
+- **API Gateway Integration (`apps/api/src/index.ts` & `apps/api/src/middleware/better-auth.ts`):**
+  - Proxies every `/api/v1/auth/*` request directly to the Hostinger Better Auth handler over the authenticated `X-Worker-Authorization` bridge.
+  - Validates sessions on protected `/api/v1/admin/*` and `/api/v1/reader/*` routes by calling `GET /api/v1/auth/get-session` with the caller's `Cookie` or `Authorization: Bearer` header.
+  - Strips any untrusted client-provided `X-Auth-*` or `X-Worker-Authorization` headers before injecting verified `X-Auth-User-Id`, `X-Auth-User-Role`, `X-Auth-User-Email`, and `X-Auth-Session-Id` headers downstream.
+- **Client Consumption:**
+  - **Next.js Admin Dashboard:** Uses Better Auth HttpOnly cookies (`better-auth.session_token`) with explicit allowlisted CORS origins (`credentials: 'include'`).
+  - **Expo React Native Reader App:** Uses the Better Auth `bearer()` plugin (`set-auth-token` response header on sign-in, sent as `Authorization: Bearer <token>` on API calls).
 
 ---
 
@@ -420,17 +439,17 @@ model Highlight {
 }
 
 model AuditLog {
-  id         String   @id @default(cuid())
-  actorId    String
-  action     String
-  entityType String
-  entityId   String
+  id         String   @id @default(uuid()) @db.VarChar(36)
+  actorId    String?  @db.VarChar(36)
+  action     String   @db.VarChar(64)
+  entityType String   @db.VarChar(64)
+  entityId   String   @db.VarChar(64)
   metadata   String?  @db.Text
   createdAt  DateTime @default(now())
-  actor      User     @relation(fields: [actorId], references: [id], onDelete: Cascade)
 
-  @@index([actorId])
   @@index([entityType, entityId])
+  @@index([actorId])
+  @@index([createdAt])
   @@map("audit_logs")
 }
 ```
@@ -611,18 +630,32 @@ All endpoints are exposed under `/api/v1` through the Cloudflare Worker API Gate
 
 ## 7. Expo React Native Integration Contract
 
-The mobile reader application communicates directly with the API Gateway using standard Bearer authorization:
+The mobile reader application authenticates through **Better Auth** (`/api/v1/auth/*`) using the `bearer()` plugin and sends the returned Bearer token to the API Gateway:
 
 ```typescript
-// Mobile API Client Configuration
+// Mobile API Client Configuration (Better Auth Bearer Flow)
 const API_BASE = 'https://api.foliopress.io/api/v1';
 
-export async function fetchBookChapterTree(bookId: string, userToken?: string) {
+export async function signInWithBetterAuth(email: string, password: string) {
+  const res = await fetch(`${API_BASE}/auth/sign-in/email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+  if (!res.ok) throw new Error('Invalid email or password');
+
+  // Better Auth bearer plugin issues the session token in the `set-auth-token` header
+  const bearerToken = res.headers.get('set-auth-token');
+  const data = await res.json();
+  return { user: data.user, token: bearerToken };
+}
+
+export async function fetchBookChapterTree(bookId: string, bearerToken?: string) {
   const headers: Record<string, string> = {
-    'Accept': 'application/json',
+    Accept: 'application/json',
   };
-  if (userToken) {
-    headers['Authorization'] = `Bearer ${userToken}`;
+  if (bearerToken) {
+    headers['Authorization'] = `Bearer ${bearerToken}`;
   }
 
   const res = await fetch(`${API_BASE}/books/${bookId}/chapters`, { headers });

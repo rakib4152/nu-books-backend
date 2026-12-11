@@ -55,8 +55,8 @@ export const ArchitectureGuideModal: React.FC = () => {
               <strong>Hostinger Node.js Prisma Daemon</strong>
             </p>
             <ul className="list-disc pl-4 space-y-1 text-[11px] text-neutral-600 dark:text-neutral-300">
-              <li>Native TCP MySQL connections</li>
-              <li>Prisma Client ORM with connection pooling</li>
+              <li>Better Auth service (Prisma MySQL + Bearer plugin)</li>
+              <li>Native TCP MySQL connections &amp; Prisma pooling</li>
               <li>PDF Outline parsing (<code>pdfjs-dist</code>)</li>
               <li>Asynchronous background worker queue</li>
             </ul>
@@ -143,12 +143,16 @@ npx prisma generate`}
             </span>
             <div className="p-3 bg-neutral-900 text-neutral-200 rounded-md relative">
               <pre className="overflow-x-auto">
-{`# Start via PM2 daemon
+{`# Configure Better Auth & Bridge env vars, then start via PM2
+export BETTER_AUTH_SECRET="<32-byte-random-hex>"
+export BETTER_AUTH_URL="https://api.foliopress.io"
+export BETTER_AUTH_TRUSTED_ORIGINS="https://admin.foliopress.io"
+export DB_SERVICE_SECRET="<shared-gateway-secret>"
 pm2 start dist/server.js --name "foliopress-db-service" --env production
 pm2 save`}
               </pre>
               <button
-                onClick={() => copyToClipboard(`pm2 start dist/server.js --name "foliopress-db-service" --env production\npm2 save`, 2)}
+                onClick={() => copyToClipboard(`export BETTER_AUTH_SECRET="<32-byte-random-hex>"\nexport BETTER_AUTH_URL="https://api.foliopress.io"\nexport BETTER_AUTH_TRUSTED_ORIGINS="https://admin.foliopress.io"\nexport DB_SERVICE_SECRET="<shared-gateway-secret>"\npm2 start dist/server.js --name "foliopress-db-service" --env production\npm2 save`, 2)}
                 className="absolute top-2 right-2 p-1.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300"
               >
                 {copiedIndex === 2 ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
